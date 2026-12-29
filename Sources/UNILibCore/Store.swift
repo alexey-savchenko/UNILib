@@ -2,48 +2,43 @@ import Foundation
 
 @Observable
 public final class Store<State: Equatable & Sendable, Action: Sendable> {
-    private(set) var _state: State
-    let reducer: Reducer<State, Action>
-    private let queue = DispatchQueue(
-        label: "store.queue",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
-    
+    /// Read and written only on `queue`.
+    @ObservationIgnored private var value: State
+    @ObservationIgnored let reducer: Reducer<State, Action>
+    @ObservationIgnored private let queue = DispatchQueue(label: "store.queue", qos: .userInitiated)
+
+    /// Waits for the actions already sent. Do not read it in a reducer.
     public var state: State {
         get {
-            queue.sync { _state }
+            access(keyPath: \.state)
+            return queue.sync { value }
         }
         set {
-            queue.async(flags: .barrier) { [weak self] in
-                self?.updateState(newValue)
+            queue.async { [weak self] in
+                self?.update { $0 = newValue }
             }
         }
     }
-    
+
     public init(initialState: State, reducer: Reducer<State, Action>) {
-        self._state = initialState
+        self.value = initialState
         self.reducer = reducer
     }
-    
-    private func updateState(_ newState: State) {
-        _state = newState
-    }
-    
+
     public func send(_ action: Action) {
-        queue.async(flags: .barrier) { [weak self] in
+        queue.async { [weak self] in
             guard let self else { return }
-            
-            let oldState = self._state
-            self.reducer.reduce(&self._state, action, self.send)
-            
-            // Notify observers on main queue if state changed
-            if oldState != self._state {
-                DispatchQueue.main.async {
-                    // This triggers @Observable notifications
-                    self.state = self._state
-                }
-            }
+            self.update { self.reducer.reduce(&$0, action, self.send) }
+        }
+    }
+
+    private func update(_ change: (inout State) -> Void) {
+        let oldValue = value
+        change(&value)
+        guard oldValue != value else { return }
+        // Only notifies. A write of the state here would undo the actions reduced in between.
+        DispatchQueue.main.async {
+            self.withMutation(keyPath: \.state) {}
         }
     }
 }
